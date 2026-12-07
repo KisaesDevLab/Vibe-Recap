@@ -101,6 +101,12 @@ total tax (verifier now feeds back into the retry loop), and the "tax year exact
 ## Releases
 
 - v0.1.0 (2026-09-05): first release, all nine phases.
+- v0.6.4 (2026-12-07): `@kisaesdevlab/vibe-auth` client 1.0.28 -> 1.0.30: when authentik does not
+  answer, `/auth/oidc/start` redirects to `/login?vibe_auth_error=idp_unreachable` and the sign-in
+  page says so (no blank 502); the callback's token exchange, JWKS and userinfo wait
+  `VIBE_OIDC_TIMEOUT_MS` (default 15000) with one retry, failing with `idp_timeout` /
+  `idp_unreachable`. The api's request log no longer writes query strings (the OIDC callback's
+  `code`/`state`) or password-reset and invite tokens (PR #3).
 - v0.6.3 (2026-12-07): `@kisaesdevlab/vibe-auth` client 1.0.5 -> 1.0.28 (Q76): the login CSRF
   cookie binds sign-in to the browser that started it (start and callback must use the
   `VIBE_OIDC_PUBLIC_URL` address), `return_to` refuses control characters and backslashes, Test
