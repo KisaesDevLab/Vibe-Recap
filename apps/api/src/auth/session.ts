@@ -113,6 +113,15 @@ export async function destroyOtherSessions(db: Db, userId: string, keepId: strin
 }
 
 /**
+ * Move a single sign-on session to the identity provider's new session after the admin re-signed
+ * in there for Settings > Authentication's "Test connection" (`SessionAdapter.rebindIdentity`).
+ * Issuer and subject stay: the package only calls this for the same account.
+ */
+export async function rebindSessionIdentity(db: Db, id: string, next: { sid: string | null; idTokenWrapped: string | null }): Promise<void> {
+  await db.update(sessions).set({ oidcSid: next.sid, oidcIdTokenWrapped: next.idTokenWrapped }).where(eq(sessions.id, id));
+}
+
+/**
  * Back-channel logout from the identity provider (Q57). A logout token that names an IdP session
  * (`sid`) ends only the sessions born from it; one that names just the subject ends every
  * single sign-on session of that identity. Local-password sessions of the same user are left
