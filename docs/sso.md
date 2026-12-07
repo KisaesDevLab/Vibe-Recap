@@ -33,6 +33,15 @@ cookie belongs to the origin in `VIBE_OIDC_PUBLIC_URL`: a sign-in started on ano
 the same box (the LAN IP on `:5183` while the registration names a hostname, or the other way
 round) is refused. Open Recap at the address it was registered with.
 
+**When the identity provider is down or slow** (1.0.30). `/auth/oidc/start` and `/auth/status`
+probe the provider first; when it does not answer, start sends the browser back to
+`/login?vibe_auth_error=idp_unreachable` and the sign-in page says the provider could not be
+reached (and, in `both`, to sign in locally) instead of a blank 502. The callback's token exchange
+and key fetch wait `VIBE_OIDC_TIMEOUT_MS` (default 15000) and retry once when nothing answered; a
+provider that never answers fails the sign-in with `idp_timeout` / `idp_unreachable` ("start sign-in
+again"). The request log writes no query string (the callback's `code` and `state`) and no
+password-reset, invite or share-link token.
+
 What does not change: nothing from a return goes to the identity provider. It learns that a
 person signed in to Recap, and tells Recap that person's email, name and groups. The worker is
 untouched and still has no route out.
