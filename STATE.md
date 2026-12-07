@@ -101,6 +101,11 @@ total tax (verifier now feeds back into the retry loop), and the "tax year exact
 ## Releases
 
 - v0.1.0 (2026-09-05): first release, all nine phases.
+- v0.6.3 (2026-12-07): `@kisaesdevlab/vibe-auth` client 1.0.5 -> 1.0.28 (Q76): the login CSRF
+  cookie binds sign-in to the browser that started it (start and callback must use the
+  `VIBE_OIDC_PUBLIC_URL` address), `return_to` refuses control characters and backslashes, Test
+  connection keeps the admin's session (`rebindIdentity`, D34), last-admin floor and `breakglass
+  verify` through the package. Worker image: `libatomic1` for Playwright 1.65's node driver.
 - v0.6.2 (2026-10-06): a return / e-sign link on a share, shown as a button on the watch page
   after the client verifies (Q75); migration 0011.
 - v0.6.1 (2026-10-02): the watch host through the Vibe Appliance (Q74): a `watch` surface in the
