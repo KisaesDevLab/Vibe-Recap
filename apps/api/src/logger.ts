@@ -38,9 +38,17 @@ export const REDACT_PATHS = [
   "*.notes",
 ];
 
-/** URLs that carry a bearer secret in the path (client share links, Q73) are logged without it. */
+/**
+ * URLs that carry a bearer secret are logged without it: the token in the path of a client share
+ * link (Q73), a password-reset link and an invite link, and every query string (the OIDC
+ * callback's `code` and `state`, search terms that can name a client).
+ */
 export function maskUrl(url: string | undefined): string | undefined {
-  return url?.replace(/^\/watch\/[^/?#]+/, "/watch/[token]");
+  return url
+    ?.replace(/[?#].*$/s, (m) => `${m[0]}[redacted]`)
+    .replace(/^\/watch\/[^/?#]+/, "/watch/[token]")
+    .replace(/^\/api\/auth\/reset-password\/[^/?#]+/, "/api/auth/reset-password/[token]")
+    .replace(/^\/api\/invite\/[^/?#]+/, "/api/invite/[token]");
 }
 
 export function loggerOptions(level: string): LoggerOptions {
