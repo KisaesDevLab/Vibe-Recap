@@ -20,7 +20,7 @@
     "@fastify/formbody": "^8.0.2",
     "@fastify/multipart": "^10.1.1",
     "@fastify/rate-limit": "^11.2.0",
-    "@kisaesdevlab/vibe-auth": "^1.0.5",
+    "@kisaesdevlab/vibe-auth": "^1.0.28",
     "@vibe-recap/shared": "*",
     "age-encryption": "^0.3.1",
     "archiver": "^7.0.1",

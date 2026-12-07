@@ -7,17 +7,19 @@
  * provisions the emergency account, so it imports the user adapter and nothing from the HTTP
  * server. The password is printed once, by `ensure` when it creates the account and by `rotate`.
  */
+import type { VibeAuthCliAdapter } from "@kisaesdevlab/vibe-auth";
 import { loadConfig } from "./config.js";
 import { createDb } from "./db/index.js";
-import { ADMIN_ROLE, BREAKGLASS_EMAIL, createVibeAuthAudit, createVibeAuthUsers } from "./lib/vibeAuthUsers.js";
+import { ADMIN_ROLE, BREAKGLASS_EMAIL, breakglassCheck, createVibeAuthAudit, createVibeAuthUsers } from "./lib/vibeAuthUsers.js";
 
-export default function adapter() {
+export default function adapter(): VibeAuthCliAdapter {
   const { db, close } = createDb(loadConfig().DATABASE_URL, { max: 2 });
   return {
     users: createVibeAuthUsers(db),
     audit: createVibeAuthAudit(db),
     adminRole: ADMIN_ROLE,
     breakglassEmail: BREAKGLASS_EMAIL,
+    breakglassCheck: breakglassCheck(db),
     close,
   };
 }

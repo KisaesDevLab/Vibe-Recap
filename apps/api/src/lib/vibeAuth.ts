@@ -30,7 +30,7 @@ import {
 import { eq } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { users } from "../db/schema.js";
-import { SESSION_COOKIE, createSession, destroySession, destroySessionsByIdentity } from "../auth/session.js";
+import { SESSION_COOKIE, createSession, destroySession, destroySessionsByIdentity, rebindSessionIdentity } from "../auth/session.js";
 import { cookieOptions } from "../routes/auth.js";
 import { ADMIN_ROLE, DEFAULT_ROLE_MAP, PRODUCT_ROLES, createVibeAuthAudit, createVibeAuthUsers } from "./vibeAuthUsers.js";
 
@@ -39,14 +39,6 @@ declare module "fastify" {
     vibeAuth: VibeAuth;
   }
 }
-
-/**
- * The package is framework-neutral and types its adapter arguments as Express objects. Under
- * `vibeAuthFastify` what actually arrives is the Fastify request and reply, so they are re-typed
- * here, once, rather than cast at each use.
- */
-const asRequest = (req: unknown): FastifyRequest => req as FastifyRequest;
-const asReply = (res: unknown): FastifyReply => res as FastifyReply;
 
 /**
  * The package's stores run plain `$1` SQL and hand over JS values (Date, boolean, string[]).
@@ -61,10 +53,13 @@ export function textParam(value: unknown): string | null {
   return String(value);
 }
 
-function sessionAdapter(app: FastifyInstance, secretWrap: SecretWrap): SessionAdapter {
+/**
+ * The package's adapter types are framework-neutral (`SessionAdapter<Req, Res>`, 1.0.6); under
+ * `vibeAuthFastify` what arrives is the Fastify request and reply.
+ */
+function sessionAdapter(app: FastifyInstance, secretWrap: SecretWrap): SessionAdapter<FastifyRequest, FastifyReply> {
   return {
-    async create(req, res, user: VibeUser, identity: SessionIdentity) {
-      const request = asRequest(req);
+    async create(request, reply, user: VibeUser, identity: SessionIdentity) {
       const now = new Date();
       const session = await createSession(app.db, user.id, app.sessionPolicy, {
         ip: request.ip,
@@ -78,21 +73,21 @@ function sessionAdapter(app: FastifyInstance, secretWrap: SecretWrap): SessionAd
       });
       await app.db.update(users).set({ lastLoginAt: now, updatedAt: now }).where(eq(users.id, user.id));
       // The SPA picks the CSRF token up from GET /api/auth/me on boot, as it does after a reload.
-      void asReply(res).setCookie(SESSION_COOKIE, session.id, cookieOptions(app));
+      void reply.setCookie(SESSION_COOKIE, session.id, cookieOptions(app));
     },
 
-    async destroy(req, res) {
-      const current = asRequest(req).auth;
+    async destroy(request, reply) {
+      const current = request.auth;
       if (current) await destroySession(app.db, current.session.id);
-      void asReply(res).clearCookie(SESSION_COOKIE, { path: "/" });
+      void reply.clearCookie(SESSION_COOKIE, { path: "/" });
     },
 
-    async currentUserId(req) {
-      return asRequest(req).auth?.user.id ?? null;
+    async currentUserId(request) {
+      return request.auth?.user.id ?? null;
     },
 
-    async currentIdentity(req) {
-      const s = asRequest(req).auth?.session;
+    async currentIdentity(request) {
+      const s = request.auth?.session;
       if (!s?.oidcIssuer || !s.oidcSubject) return null;
       let idToken: string | undefined;
       try {
@@ -111,6 +106,21 @@ function sessionAdapter(app: FastifyInstance, secretWrap: SecretWrap): SessionAd
 
     async destroyByIdentity(identity) {
       return destroySessionsByIdentity(app.db, identity);
+    },
+
+    /**
+     * Settings > Authentication's "Test connection" signs the admin in again at the identity
+     * provider (`prompt=login`). authentik answers that by replacing its own session and sending
+     * back-channel logout for the old `sid`, which would end the admin's Recap session mid-test.
+     * With this method the package holds that one logout and, once the test comes back as the
+     * same account, moves the CURRENT session row to the new `sid` and ID token (1.0.21, D34).
+     * Recap has no step-up; Test connection is the only caller.
+     */
+    async rebindIdentity(request, _reply, identity) {
+      const current = request.auth?.session;
+      if (!current) throw new Error("rebindIdentity without a session");
+      const idTokenWrapped = identity.idToken ? await secretWrap.wrap(identity.idToken) : null;
+      await rebindSessionIdentity(app.db, current.id, { sid: identity.sid ?? null, idTokenWrapped });
     },
   };
 }
@@ -159,6 +169,8 @@ export async function registerVibeAuth(app: FastifyInstance, opts: VibeAuthPlugi
     breakglassLoginPath: "/login/local",
     defaultReturnTo: "/",
     trustProxy: app.config.TRUST_PROXY,
+    // The sign-in cookie (1.0.28, login CSRF) is Secure exactly when recap_sid is.
+    loginCookieSecure: app.config.COOKIE_SECURE,
     syncRoles: true,
     logger: {
       info: (msg, meta) => app.log.info(meta ?? {}, msg),
