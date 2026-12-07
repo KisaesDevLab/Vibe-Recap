@@ -20,6 +20,12 @@ export interface FakeUser {
   roles?: string[];
   /** Defaults to `["pwd"]`. Recap does not require a second factor from the identity provider. */
   amr?: string[];
+  /**
+   * The provider's session id in the ID token; defaults to `sid-<sub>`. Change it between two
+   * sign-ins to play authentik replacing its session on a re-sign-in (upstream's
+   * `replaceSessionOnPromptLogin`, 1.0.21).
+   */
+  sid?: string;
 }
 
 export interface FakeIdpOptions {
@@ -101,7 +107,7 @@ export class FakeIdp {
       groups: u.groups,
       roles: u.roles,
       amr: u.amr ?? ["pwd"],
-      sid: `sid-${u.sub}`,
+      sid: u.sid ?? `sid-${u.sub}`,
       nonce: o.nonce,
       at_hash: atHash(o.accessToken),
     };

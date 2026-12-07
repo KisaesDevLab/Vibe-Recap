@@ -5,11 +5,11 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { breakglassEnsure, breakglassRotate, makeAudit } from "@kisaesdevlab/vibe-auth";
+import { breakglassEnsure, breakglassRotate, breakglassStatus, breakglassVerify, makeAudit } from "@kisaesdevlab/vibe-auth";
 import { buildApp } from "../src/app.js";
 import { auditEvents, sessions, users } from "../src/db/schema.js";
 import { hashPassword } from "../src/auth/password.js";
-import { ADMIN_ROLE, BREAKGLASS_EMAIL, BREAKGLASS_USERNAME, createVibeAuthAudit, createVibeAuthUsers } from "../src/lib/vibeAuthUsers.js";
+import { ADMIN_ROLE, BREAKGLASS_EMAIL, BREAKGLASS_USERNAME, breakglassCheck, createVibeAuthAudit, createVibeAuthUsers } from "../src/lib/vibeAuthUsers.js";
 import { FakeIdp } from "./fake-idp.js";
 import { Client, FakeEmailClient, FakeStager, createTestContext, servicesAvailable, type TestContext } from "./helpers.js";
 
@@ -40,6 +40,12 @@ async function ssoLogin(c: Client, idp: FakeIdp, returnTo?: string) {
   const callback = new URL(consent.headers.get("location")!);
   expect(callback.origin).toBe(PUBLIC_URL);
   return c.get(callback.pathname + callback.search);
+}
+
+/** Every Set-Cookie of a response, as a list. */
+function setCookies(res: { headers: Record<string, unknown> }): string[] {
+  const v = res.headers["set-cookie"];
+  return Array.isArray(v) ? v.map(String) : v ? [String(v)] : [];
 }
 
 async function auditActions(ctx: TestContext, prefix: string) {
@@ -164,7 +170,8 @@ describe.skipIf(!available)("single sign-on: both", () => {
     idp.user = { sub: "sub-eve", email: "admin@example.com", email_verified: false, groups: ["vibe-admin"] };
     const unverified = await ssoLogin(new Client(ctx.app), idp);
     expect(unverified.statusCode).toBe(401);
-    expect(unverified.headers["set-cookie"]).toBeUndefined();
+    // No session. The only cookie is the package clearing its own sign-in cookie (1.0.28).
+    expect(setCookies(unverified).filter((c) => !/^vibe_auth_login_[^=]+=;/.test(c))).toEqual([]);
 
     idp.user = { sub: "sub-nobody", email: "nobody@example.com", email_verified: true, groups: ["some-other-group"] };
     expect((await ssoLogin(new Client(ctx.app), idp)).statusCode).toBe(401);
@@ -185,9 +192,11 @@ describe.skipIf(!available)("single sign-on: both", () => {
     expect((await ssoLogin(c, idp)).statusCode).toBe(302);
     const [u] = await ctx.db.select().from(users).where(eq(users.email, "admin@example.com"));
     expect(u!.role).toBe("admin");
-    const refused = (await auditActions(ctx, "vibe.auth.role.changed")).filter((r) => r.meta.refused === true);
-    expect(refused).toHaveLength(1);
-    expect(refused[0]!.meta).toMatchObject({ why: "last_active_admin", to: "staff" });
+    // The package asks countOtherActiveAdmins first and audits the refusal itself (1.0.6); no
+    // row claims the demotion happened.
+    const changes = (await auditActions(ctx, "vibe.auth.role.changed")).filter((r) => r.meta.to === "staff" && r.meta.from === "admin");
+    expect(changes).toHaveLength(1);
+    expect(changes[0]!.meta).toMatchObject({ refused: true, reason: "last_admin" });
   });
 
   it("an account that exists only through single sign-on cannot mint a local password from its mailbox", async () => {
@@ -260,6 +269,129 @@ describe.skipIf(!available)("single sign-on: both", () => {
     expect(end.searchParams.get("id_token_hint")).toMatch(/^eyJ/);
     expect(end.searchParams.get("post_logout_redirect_uri")).toBe(`${PUBLIC_URL}/auth/oidc/logged-out`);
     expect((await full.get("/api/auth/me")).statusCode).toBe(401);
+  });
+});
+
+describe.skipIf(!available)("single sign-on: the sign-in cookie (login CSRF, vibe-auth 1.0.28)", () => {
+  let ctx: TestContext;
+  let idp: FakeIdp;
+  beforeAll(async () => {
+    idp = await new FakeIdp({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, user: { sub: "unset" } }).start();
+    ctx = await createTestContext({}, { authEnv: authEnv(idp, "both") });
+    await new Client(ctx.app).setup();
+  });
+  afterAll(async () => {
+    await ctx?.close();
+    await idp?.stop();
+  });
+
+  /** Start a sign-in in `c` and let the fake provider consent; returns the callback to deliver. */
+  async function startAndConsent(c: Client, query = "") {
+    const start = await c.get(`/auth/oidc/start${query}`);
+    expect(start.statusCode).toBe(302);
+    const consent = await fetch(String(start.headers.location), { redirect: "manual" });
+    const callback = new URL(consent.headers.get("location")!);
+    return { start, callback: callback.pathname + callback.search };
+  }
+
+  it("start sets a per-sign-in cookie scoped to the callback, the callback needs it, and clears it beside recap_sid", async () => {
+    idp.user = { sub: "sub-cora", email: "cora@example.com", email_verified: true, groups: ["vibe-staff"] };
+    const c = new Client(ctx.app);
+    const { start, callback } = await startAndConsent(c);
+
+    const login = setCookies(start).find((v) => v.startsWith("vibe_auth_login_"));
+    expect(login).toBeDefined();
+    expect(login).toMatch(/; Path=\/auth\/oidc\/callback(;|$)/);
+    expect(login).toMatch(/; HttpOnly/);
+    expect(login).toMatch(/; SameSite=Lax/);
+    expect(login).not.toMatch(/; Secure/); // COOKIE_SECURE=false here, as on a LAN http box
+    const name = login!.split("=")[0]!;
+    expect(c.cookies.has(name)).toBe(true);
+
+    const done = await c.get(callback);
+    expect(done.statusCode).toBe(302);
+    const cookies = setCookies(done);
+    // Both survive together: the session adapter's reply.setCookie and the plugin's own header.
+    expect(cookies.some((v) => /^recap_sid=[^;]+;.*HttpOnly.*SameSite=Strict/i.test(v))).toBe(true);
+    expect(cookies.some((v) => v.startsWith(`${name}=;`) && /Max-Age=0/i.test(v))).toBe(true);
+    expect(c.cookies.has(name)).toBe(false);
+    expect((await c.get("/api/auth/me")).json().user).toMatchObject({ email: "cora@example.com", role: "staff" });
+  });
+
+  it("a callback delivered to a browser that did not start the sign-in is refused (login CSRF)", async () => {
+    idp.user = { sub: "sub-mallory", email: "mallory@example.com", email_verified: true, groups: ["vibe-admin"] };
+    const attacker = new Client(ctx.app);
+    const { callback } = await startAndConsent(attacker);
+
+    // The victim's browser follows the attacker's callback link: it has no sign-in cookie.
+    const victim = new Client(ctx.app);
+    const res = await victim.get(callback);
+    expect(res.statusCode).not.toBe(302);
+    expect(setCookies(res).some((v) => v.startsWith("recap_sid="))).toBe(false);
+    expect(victim.cookies.has("recap_sid")).toBe(false);
+    expect((await victim.get("/api/auth/me")).statusCode).toBe(401);
+    expect(await ctx.db.select().from(users).where(eq(users.email, "mallory@example.com"))).toHaveLength(0);
+    const failures = await auditActions(ctx, "vibe.auth.login.failure");
+    expect(failures.at(-1)!.meta).toMatchObject({ reason: "browser_mismatch" });
+  });
+
+  it("Test connection keeps the admin's own single sign-on session when the provider replaces its session", async () => {
+    idp.user = { sub: "sub-ada", email: "ada@example.com", email_verified: true, groups: ["vibe-admin"] };
+    const admin = new Client(ctx.app);
+    expect((await ssoLogin(admin, idp)).statusCode).toBe(302);
+    const [before] = await ctx.db.select().from(sessions).where(eq(sessions.oidcSubject, "sub-ada"));
+    expect(before!.oidcSid).toBe("sid-sub-ada");
+
+    // authentik signs the admin in again for prompt=login: a new provider session, and a
+    // back-channel logout for the old one that arrives BEFORE the callback.
+    idp.user = { ...idp.user, sid: "sid-sub-ada-2" };
+    const { callback } = await startAndConsent(admin, "?test=1");
+    const logout = await ctx.app.inject({
+      method: "POST",
+      url: "/auth/oidc/backchannel",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: `logout_token=${encodeURIComponent(await idp.logoutToken({ sub: "sub-ada", sid: "sid-sub-ada" }))}`,
+    });
+    expect(logout.statusCode).toBe(200);
+    expect((await admin.get("/api/auth/me")).statusCode).toBe(200); // held, not carried out
+
+    const result = await admin.get(callback);
+    expect(result.statusCode).toBe(200);
+    expect(result.body).toMatch(/Signed in as ada@example\.com/);
+    expect((await admin.get("/api/auth/me")).statusCode).toBe(200);
+    const [after] = await ctx.db.select().from(sessions).where(eq(sessions.id, before!.id));
+    expect(after!.oidcSid).toBe("sid-sub-ada-2");
+    expect(after!.oidcIdTokenWrapped).not.toBe(before!.oidcIdTokenWrapped);
+    expect((await auditActions(ctx, "vibe.auth.session.rebound")).length).toBe(1);
+
+    // Signing out at the provider now ends it through the new session id.
+    await ctx.app.inject({
+      method: "POST",
+      url: "/auth/oidc/backchannel",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: `logout_token=${encodeURIComponent(await idp.logoutToken({ sub: "sub-ada", sid: "sid-sub-ada-2" }))}`,
+    });
+    expect((await admin.get("/api/auth/me")).statusCode).toBe(401);
+  });
+});
+
+describe.skipIf(!available)("single sign-on: the sign-in cookie follows COOKIE_SECURE", () => {
+  let ctx: TestContext;
+  let idp: FakeIdp;
+  beforeAll(async () => {
+    idp = await new FakeIdp({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, user: { sub: "unset" } }).start();
+    ctx = await createTestContext({ COOKIE_SECURE: true }, { authEnv: authEnv(idp, "both") });
+  });
+  afterAll(async () => {
+    await ctx?.close();
+    await idp?.stop();
+  });
+
+  it("is Secure when recap_sid is, even though the public URL here is plain http", async () => {
+    const start = await new Client(ctx.app).get("/auth/oidc/start");
+    expect(start.statusCode).toBe(302);
+    const login = setCookies(start).find((v) => v.startsWith("vibe_auth_login_"));
+    expect(login).toMatch(/; Secure/);
   });
 });
 
@@ -362,5 +494,20 @@ describe.skipIf(!available)("single sign-on: oidc_only and break-glass", () => {
     expect(rotated.password).not.toBe(breakglassPassword);
     expect((await new Client(ctx.app).login(BREAKGLASS_USERNAME, breakglassPassword)).statusCode).toBe(401);
     expect((await new Client(ctx.app).login(BREAKGLASS_USERNAME, rotated.password!)).statusCode).toBe(200);
+  });
+
+  it("breakglass verify and status answer for the Vibe Appliance (vibe-auth 1.0.6)", async () => {
+    const vibeUsers = createVibeAuthUsers(ctx.db);
+    const [row] = await ctx.db.select().from(users).where(eq(users.email, BREAKGLASS_EMAIL));
+    // The password the Appliance stores is checked against the hash; a restored database is caught.
+    await vibeUsers.setLocalPassword(row!.id, "the-stored-break-glass-password");
+    expect(await breakglassVerify({ users: vibeUsers, username: BREAKGLASS_USERNAME, password: "the-stored-break-glass-password" })).toEqual({ exists: true, checked: true, matches: true });
+    expect(await breakglassVerify({ users: vibeUsers, username: BREAKGLASS_USERNAME, password: "a-password-from-before-the-restore" })).toMatchObject({ checked: true, matches: false });
+
+    // A lockout makes it not ready, in words the operator can act on.
+    await ctx.db.update(users).set({ lockedUntil: new Date(Date.now() + 600_000) }).where(eq(users.id, row!.id));
+    const status = await breakglassStatus({ users: vibeUsers, username: BREAKGLASS_USERNAME, adminRole: ADMIN_ROLE, check: breakglassCheck(ctx.db) });
+    expect(status).toMatchObject({ exists: true, admin: true, locked: true, ready: false });
+    expect(status.problems).toContain("account is locked");
   });
 });
