@@ -17,6 +17,7 @@ import { randomBytes } from "node:crypto";
 import type {
   AuditEvent,
   AuditSink,
+  BreakglassCheck,
   CreateLocalUserInput,
   CreateUserInput,
   UserAdapter,
@@ -26,7 +27,7 @@ import { and, eq, ne } from "drizzle-orm";
 import { ROLES, type Role } from "@vibe-recap/shared";
 import type { Db } from "../db/index.js";
 import { users, type User } from "../db/schema.js";
-import { hashPassword } from "../auth/password.js";
+import { hashPassword, verifyPassword } from "../auth/password.js";
 import { audit } from "../services/audit.js";
 
 /** Most privileged first: the package breaks a tie between mapped groups by this order. */
@@ -34,10 +35,10 @@ export const PRODUCT_ROLES = ["admin", "preparer", "staff", "viewer"] as const s
 export const ADMIN_ROLE: Role = "admin";
 
 /**
- * Stated rather than left to the package's `defaultRoleMapFor`, which guesses from role names
- * and falls back to the least privileged role (it would make every `vibe-manager` a viewer).
- * A user in none of these groups is refused. `VIBE_OIDC_ROLE_MAP` or Settings > Authentication
- * overrides it.
+ * Stated rather than left to the package's `defaultRoleMapFor`, which since 1.0.6 matches group
+ * names to role names and leaves every other group unmapped (no `vibe-manager` or `vibe-partner`
+ * for Recap's vocabulary). A user in none of these groups is refused. `VIBE_OIDC_ROLE_MAP` or
+ * Settings > Authentication overrides it.
  */
 export const DEFAULT_ROLE_MAP: Record<string, Role> = {
   "vibe-admin": "admin",
@@ -88,6 +89,19 @@ function toVibeUser(row: User): VibeUser {
   };
 }
 
+/**
+ * Active admins other than `userId`. Break-glass is not counted: it is an emergency account, not
+ * someone at a desk, so it never makes demoting the last real admin safe.
+ */
+async function otherActiveAdmins(db: Db, userId: string): Promise<number> {
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.role, ADMIN_ROLE), eq(users.disabled, false), ne(users.id, userId), ne(users.email, BREAKGLASS_EMAIL)))
+    .limit(1);
+  return rows.length;
+}
+
 export function createVibeAuthUsers(db: Db): UserAdapter {
   const adapter: UserAdapter = {
     async findById(id) {
@@ -132,29 +146,30 @@ export function createVibeAuthUsers(db: Db): UserAdapter {
       // existing local account linked by email. If that account is the firm's only working admin
       // and its groups map lower, syncing would leave nobody able to open Settings > Users or
       // Settings > Authentication to undo it, which is the lockout PATCH /api/users/:id already
-      // refuses. Keep the role and say so. Break-glass is not "another admin": it is an emergency
-      // account, not someone at a desk.
+      // refuses. The package asks `countOtherActiveAdmins` first and audits the refusal itself;
+      // this repeats the check at the write so nothing else calling setRole can get round it, and
+      // `false` tells the package the role was kept (1.0.6).
       if (next !== ADMIN_ROLE) {
         const [target] = await db.select({ role: users.role }).from(users).where(eq(users.id, userId)).limit(1);
-        if (target?.role === ADMIN_ROLE) {
-          const others = await db
-            .select({ id: users.id })
-            .from(users)
-            .where(and(eq(users.role, ADMIN_ROLE), eq(users.disabled, false), ne(users.id, userId), ne(users.email, BREAKGLASS_EMAIL)))
-            .limit(1);
-          if (others.length === 0) {
-            await audit(db, {
-              actor: { id: null, label: "vibe-auth" },
-              action: "vibe.auth.role.changed",
-              target: { type: "user", id: userId },
-              meta: { refused: true, from: ADMIN_ROLE, to: next, why: "last_active_admin", note: "role kept; supersedes the adjacent role.changed row" },
-            }).catch(() => undefined);
-            return;
-          }
-        }
+        if (target?.role === ADMIN_ROLE && (await otherActiveAdmins(db, userId)) === 0) return false;
       }
 
       await db.update(users).set({ role: next, updatedAt: new Date() }).where(eq(users.id, userId));
+      return true;
+    },
+
+    async countOtherActiveAdmins(excludeUserId) {
+      return otherActiveAdmins(db, excludeUserId);
+    },
+
+    /**
+     * `breakglass verify` (1.0.6): does the password the Vibe Appliance stored still sign in? A
+     * database restore can separate the two, and nothing else would notice before an outage.
+     */
+    async verifyLocalPassword(userId, password) {
+      if (!UUID.test(userId)) return false;
+      const [row] = await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.id, userId)).limit(1);
+      return row ? verifyPassword(row.passwordHash, password) : false;
     },
 
     async createLocalUser(input: CreateLocalUserInput) {
@@ -188,6 +203,23 @@ export function createVibeAuthUsers(db: Db): UserAdapter {
     },
   };
   return adapter;
+}
+
+/**
+ * `breakglass status` (1.0.6): what would stop the break-glass account signing in during an
+ * outage. Recap has no second factor; a lockout and a forced password change are the blockers.
+ */
+export function breakglassCheck(db: Db): (user: VibeUser) => Promise<BreakglassCheck> {
+  return async (user) => {
+    if (!UUID.test(user.id)) return {};
+    const [row] = await db
+      .select({ lockedUntil: users.lockedUntil, mustChangePassword: users.mustChangePassword })
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    if (!row) return {};
+    return { locked: !!row.lockedUntil && row.lockedUntil.getTime() > Date.now(), mustChangePassword: row.mustChangePassword };
+  };
 }
 
 /**
