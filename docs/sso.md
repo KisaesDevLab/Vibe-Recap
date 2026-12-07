@@ -16,8 +16,22 @@ as it did before. Local accounts, invites, password reset and the `/setup` page 
 | `oidc_only` | the button only | the break-glass account, at `/login/local` |
 
 The mode is seeded from the environment and can be changed at **Settings › Authentication**
-(admins only). What that page stores overrides the environment. Switching to `oidc_only` there is
-refused until a break-glass account exists and a *Test connection* has succeeded in that session.
+(admins only), with two exceptions since `@kisaesdevlab/vibe-auth` 1.0.23/1.0.24: once the
+environment sets `VIBE_OIDC_CLIENT_ID` (a broker registration), the issuer, internal base, client
+ID and secret come from the environment only and the page shows them read-only; and when the
+environment also sets `VIBE_AUTH_MODE` (the Vibe Appliance does), that mode wins and the page
+shows it read-only (change it with `sudo vibe identity mode vibe-recap <mode>`). Otherwise what
+the page stores overrides the environment. Switching to `oidc_only` there is refused until a
+break-glass account exists and a *Test connection* has succeeded in that session.
+
+**Start and finish a sign-in on the same address** (1.0.28). `/auth/oidc/start` sets a short-lived
+cookie, `vibe_auth_login_<id>` (HttpOnly, SameSite=Lax, path `/auth/oidc/callback`, `Secure`
+exactly when `COOKIE_SECURE` is on, like `recap_sid`), and the callback refuses a browser that
+does not bring it (`vibe.auth.login.failure`, reason `browser_mismatch`, "Start sign-in again").
+That stops an attacker from signing a colleague in to the attacker's account (login CSRF). The
+cookie belongs to the origin in `VIBE_OIDC_PUBLIC_URL`: a sign-in started on another address of
+the same box (the LAN IP on `:5183` while the registration names a hostname, or the other way
+round) is refused. Open Recap at the address it was registered with.
 
 What does not change: nothing from a return goes to the identity provider. It learns that a
 person signed in to Recap, and tells Recap that person's email, name and groups. The worker is
@@ -111,7 +125,9 @@ docker exec -i vibe-recap-api docker-entrypoint.sh breakglass ensure --json   # 
 
 It prints the password **once**. Store it where the firm keeps emergency credentials.
 `breakglass rotate` issues a new one and clears a lockout; `breakglass status` reports whether the
-account exists. Sign in at **`/login/local`** (not linked from anywhere) with the username
+account exists, is an active admin, is locked out or would be forced to change its password
+(`ready` and `problems`); `echo "$PW" | breakglass verify --json` reports whether a stored password
+still signs in (the Vibe Appliance runs both before it allows `oidc_only`). Sign in at **`/login/local`** (not linked from anywhere) with the username
 `vibe-breakglass`.
 
 - **Password only.** Recap has no local second factor for anyone (passkeys and TOTP are v1.1,
@@ -124,8 +140,9 @@ account exists. Sign in at **`/login/local`** (not linked from anywhere) with th
 - **It is not a first admin.** `/setup` and `seed-admin` ignore it, so an appliance that
   provisions break-glass before anyone has signed in can still be set up. In `oidc_only`, `/setup`
   is refused: the first admin arrives through the identity provider.
-- After restoring an older database, the stored password and the account no longer match and
-  nothing warns you. Run `breakglass rotate` and store the new password.
+- After restoring an older database, the stored password and the account no longer match.
+  `breakglass verify` says so (the appliance checks before `oidc_only` and in `vibe identity
+  status`); run `breakglass rotate` and store the new password.
 
 ---
 
@@ -192,6 +209,13 @@ network to `api`), name Recap's database and Redis by container name in `DATABAS
 Docker's DNS answers for whichever network it likes, so the api can start against the wrong
 database with a password error and nothing else to go on.
 
+**Test connection keeps the admin signed in.** authentik answers the test's `prompt=login` by
+replacing its own session and sending back-channel logout for the old one, before the test comes
+back. Recap implements `SessionAdapter.rebindIdentity` (package 1.0.21), so that one logout is
+held while the test runs and the admin's session moves to authentik's new session
+(`vibe.auth.session.rebound`). A test as another account, or one abandoned, carries the logout
+out. Recap has no step-up re-authentication, so this is the only re-sign-in.
+
 *Sign out* in Recap ends the Recap session only; the person stays signed in to the identity
 provider and the other Vibe apps.
 
@@ -231,16 +255,19 @@ The token reaches the build as a BuildKit secret, mounted for one `RUN`; it is i
 image history. CI uses `GITHUB_TOKEN` with `packages: read`, which works once the package's
 settings grant this repository access (*Manage Actions access*).
 
-The package lists Express as a required peer, so npm installs it beside Fastify. Nothing loads it;
-reported upstream (`Vibe-Auth/docs/integration-plans/vibe-1040-findings.md` item 1).
+Since 1.0.6 the package lists Express as an *optional* peer; nothing in Recap loads it.
 
 ## Testing
 
 `npx vitest run test/sso.integration.test.ts` from `apps/api`: the real app, the real engine, the
-real database and a fake identity provider (`test/fake-idp.ts`) that signs real tokens. Sixteen
-cases: modes, first sign-in with a mapped role, email link and role sync, the refusals, the
-last-admin floor, the reset refusal, back-channel and both sign-outs, `oidc_only` with
-break-glass, the boot refusal, and the Settings › Users guards.
+real database and a fake identity provider (`test/fake-idp.ts`) that signs real tokens. Modes,
+first sign-in with a mapped role, email link and role sync, the refusals, the last-admin floor,
+the reset refusal, back-channel and both sign-outs, the sign-in cookie end to end (set by start,
+required and cleared by the callback beside `recap_sid`, refused in another browser, `Secure`
+following `COOKIE_SECURE`), Test connection keeping the admin's session, `oidc_only` with
+break-glass, `breakglass verify`/`status`, the boot refusal, and the Settings › Users guards.
+The test `Client` keeps a cookie jar; anything that walks the sign-in redirects by hand needs one
+too, or the callback answers `browser_mismatch`.
 
 **Real browser, real authentik** (`scripts/sso-browser-check.py`, run 2026-09-22 against the
 Vibe Auth test stack on the dev box, 14/14): headless Chromium clicks *Sign in with …*, answers

@@ -309,6 +309,31 @@ non-negotiables 3, 4 and 8. Setup and rules: `docs/sharing.md`.
   contact, audited by hostname only. Test added to `shares.integration.test.ts`. Not yet tried
   with a real link from the e-sign app.
 
+## Vibe Auth client 1.0.28 (2026-12-06)
+
+`@kisaesdevlab/vibe-auth` 1.0.5 → 1.0.28 (api and web; lockfile). What changed for Recap:
+
+- **Login CSRF (1.0.28).** `/auth/oidc/start` sets `vibe_auth_login_<id>` (Path
+  `/auth/oidc/callback`, HttpOnly, SameSite=Lax) and the callback refuses a browser without it
+  (`browser_mismatch`). The package's Fastify plugin emits it beside the session adapter's
+  `reply.setCookie`; Recap writes no engine response by hand. `loginCookieSecure` =
+  `COOKIE_SECURE`. Consequence: start and callback must be on the address in
+  `VIBE_OIDC_PUBLIC_URL` (LAN IP vs hostname is refused). `docs/sso.md`.
+- **Test connection keeps the admin's session** (`rebindIdentity`, 1.0.21; Q76).
+- **1.0.6:** adapter typed `SessionAdapter<FastifyRequest, FastifyReply>` (the casts are gone);
+  `countOtherActiveAdmins` and `setRole` → `false` for the last-admin floor; `verifyLocalPassword`
+  (`breakglass verify`) and the CLI's `breakglassCheck` (locked, forced change) so the Vibe
+  Appliance can prove break-glass before `oidc_only`. Recap states its own role map, so
+  `defaultRoleMapFor` no longer guessing changes nothing.
+- **Free with the bump:** `return_to` refuses control characters and backslashes (1.0.27); env
+  wins over the settings page for client ID and mode when the appliance sets them (1.0.23/24);
+  zod 4 throughout (the package's private zod 3 copy is gone).
+- **Not used:** step-up (`markStepUp`), `requireResolvedRole` (off by decision).
+- **Tests.** `sso.integration.test.ts`: the sign-in cookie end to end (attributes, required,
+  cleared beside `recap_sid`), a callback in another browser refused, `Secure` following
+  `COOKIE_SECURE`, Test connection with authentik's session replacement played by the fake
+  provider (new `FakeUser.sid`), `breakglass verify`/`status`. Not yet run against real authentik.
+
 ## Deviations from the plan
 
 - Phase 2: the "kill the worker mid-job, the rest continue" test is deferred to Phase 3 where the
